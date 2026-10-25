@@ -303,14 +303,23 @@ image_alloc = 1073741824 # 1 GiB
   drawn twice.
 - Scrolling far past the end of the metadata in quick succession can leave the
   metadata showing from the top. Scrolling back up recovers it.
+- iTerm2 on a Retina display shows images at half the size Yazi expects. Yazi
+  takes its cell size from iTerm2 in points, but iTerm2 draws one image pixel
+  to one screen pixel. The plugin reads the cell width in screen pixels once
+  per session with `perl`, which macOS includes, and centers the image by the
+  size it has on screen. Yazi still makes the image fit the room it is given
+  in its own larger cells, so a wide image is drawn at about a third of the
+  pane width once centered. Restart Yazi after moving the window to a display
+  with another scale.
 
 ## Troubleshooting
 
 `YAZI_LOG=debug yazi` logs one line per draw with the rect, the predicted size,
-the drawn size and the offset used:
+the drawn size, the ratio described under [Limitations](#limitations) and the
+offset used:
 
 ```
-center-media: rect 74x29, predicted 31x16, drawn 31x16, offset 21,6
+center-media: rect 74x29, predicted 31x16, drawn 31x16, ratio 1, offset 21,6
 ```
 
 If predicted and drawn keep disagreeing, the cell size is not being learned,
@@ -322,12 +331,13 @@ metadata.
 
 ## Development
 
-The metadata handling has tests that run outside Yazi, against stubs of its Lua
-API and real `mediainfo` output. Run them with Lua 5.5, the version Yazi runs
-plugins with:
+The metadata handling and the image centering have tests that run outside
+Yazi, against stubs of its Lua API and real `mediainfo` output. Run them with
+Lua 5.5, the version Yazi runs plugins with:
 
 ```sh
 lua tests/metadata.lua
+lua tests/center.lua
 ```
 
 A GitHub Actions workflow also runs the plugin inside Yazi against the tools

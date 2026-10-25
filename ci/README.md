@@ -14,8 +14,8 @@ root and the `assets` directory, so nothing in this directory reaches users.
 `check.sh` runs the checks against whichever `yazi` and `ya` come first on
 `PATH`, cheapest first:
 
-1. `tests/metadata.lua`, the unit tests, against stubs of Yazi's Lua API and
-   recorded `mediainfo` output.
+1. `tests/metadata.lua` and `tests/center.lua`, the unit tests, against stubs
+   of Yazi's Lua API and recorded `mediainfo` output.
 2. `samples.sh` generates one small file for each preview path: PNG, TIFF, SVG
    and EPS images, MP3 audio with cover art, WAV audio without, an MP4 video
    and a SubRip subtitle, plus a wide PNG.

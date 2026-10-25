@@ -72,14 +72,25 @@ local set_found = ya.sync(function(state, found)
 	state.mediainfo_found = found
 end)
 
+-- The width of a cell in screen pixels, false where it is not needed, or nil
+-- until a peek has checked, which happens once per session.
+local get_screen = ya.sync(function(state)
+	return state.screen
+end)
+
+local set_screen = ya.sync(function(state, screen)
+	state.screen = screen
+end)
+
 -- `active` is true only while this plugin's peek is running, which keeps the
 -- patched globals away from every other previewer. `current` additionally pins
 -- metadata centering to the file being previewed. Yazi 26.9.1 runs every peek
 -- in a Lua state of its own, so neither can outlive its peek there; the checks
 -- keep it that way should a later Yazi reuse the state.
 local active, current = false, {}
-local opts, cell = nil, nil
+local opts, cell, screen = nil, nil, false
 local widths = setmetatable({}, { __mode = "k" })
+local clears = setmetatable({}, { __mode = "k" })
 local heights = setmetatable({}, { __mode = "k" })
 local patched = false
 
@@ -152,13 +163,57 @@ local function learn(info, rect, drawn)
 	return true
 end
 
+-- Prints the columns and the width in pixels of the terminal (TIOCGWINSZ on macOS).
+local WINSIZE = [[open T, "<", "/dev/tty" or exit 1; ioctl(T, 0x40087468, $b = "\0" x 8) or exit 1;
+@s = unpack "S4", $b; print "$s[1] $s[2]"]]
+
+--- iTerm2 draws an image one image pixel to one screen pixel, but on a Retina
+--- display it answers Yazi's cell size query in points, which Yazi then sizes
+--- images by. The cell width in screen pixels tells how many of Yazi's cells
+--- one cell on screen is. Checked once per session.
+--- shortcut: a window moved to a display with another scale keeps the old
+--- width until Yazi restarts; check again on resize if that comes up.
+local function screen_cell()
+	local w = get_screen()
+	if w ~= nil then
+		return w
+	end
+	w = false
+	-- ssh passes LC_TERMINAL on to other systems, and the ioctl number in
+	-- WINSIZE is the macOS one.
+	local iterm = os.getenv("LC_TERMINAL") == "iTerm2" or os.getenv("TERM_PROGRAM") == "iTerm.app"
+	if iterm and ya.target_os() == "macos" then
+		local out = Command("perl"):arg({ "-e", WINSIZE }):output()
+		local cols, px = (out and out.status.success and out.stdout or ""):match("(%d+) (%d+)")
+		if cols and tonumber(cols) > 0 and tonumber(px) > 0 then
+			w = tonumber(px) / tonumber(cols)
+		end
+	end
+	set_screen(w)
+	return w
+end
+
+--- Yazi's cells per cell on screen. Read on every draw: Yazi changes its cell
+--- size once the terminal answers its query, which can happen while the first
+--- image is drawn.
+local function measure_ratio()
+	local cw = screen and rt.term.cell_size()
+	return cw and screen / cw > 1.1 and screen / cw or 1
+end
+
 local function patch()
 	if patched then
 		return
 	end
 	patched = true
 
-	local show, widget, text = ya.image_show, ya.preview_widget, ui.Text
+	local show, widget, text, clear = ya.image_show, ya.preview_widget, ui.Text, ui.Clear
+
+	ui.Clear = function(rect)
+		local c = clear(rect)
+		clears[c] = active or nil
+		return c
+	end
 
 	ui.Text = function(lines)
 		-- The bundled previewer passes the width of the whole metadata block
@@ -180,30 +235,53 @@ local function patch()
 			return show(url, rect)
 		end
 
-		local pw, ph, info = predict(url, rect)
-		local dx = (opts.horizontal and pw) and math.max(0, (rect.w - pw) // 2) or 0
-		local dy = (opts.vertical and ph) and math.max(0, (rect.h - ph) // 2) or 0
+		local ratio = measure_ratio()
 
 		local function at(x, y)
 			return ui.Rect({ x = rect.x + x, y = rect.y + y, w = rect.w - x, h = rect.h - y })
 		end
 
+		-- Offsets that center an image Yazi sizes at w x h cells, which takes up
+		-- that divided by `ratio` on screen.
+		local function offsets(w, h)
+			local x = (opts.horizontal and w) and math.max(0, (rect.w - math.ceil(w / ratio)) // 2) or 0
+			local y = (opts.vertical and h) and math.max(0, (rect.h - math.ceil(h / ratio)) // 2) or 0
+			return x, y
+		end
+
+		-- With a ratio above 1, the rect left after the offsets can be smaller
+		-- than the image in Yazi's cells, so Yazi shrinks the image and the
+		-- offsets move again. They settle within a few rounds.
+		local function place()
+			local pw, ph, info = predict(url, rect)
+			local dx, dy = offsets(pw, ph)
+			for _ = 1, ratio > 1 and 4 or 0 do
+				pw, ph = predict(url, at(dx, dy))
+				dx, dy = offsets(pw, ph)
+			end
+			return dx, dy, pw, ph, info
+		end
+
+		local dx, dy, pw, ph, info = place()
 		local placed = at(dx, dy)
 		local drawn, err = show(url, placed)
 		if not drawn then
 			return drawn, err
 		end
 		local learned = learn(info, placed, drawn)
+		ratio = measure_ratio()
 
 		-- Check the prediction, and redraw once if it was off by more than a cell.
-		local wx = opts.horizontal and math.max(0, (rect.w - drawn.w) // 2) or 0
-		local wy = opts.vertical and math.max(0, (rect.h - drawn.h) // 2) or 0
+		local wx, wy = offsets(drawn.w, drawn.h)
 		if math.abs(wx - dx) > 1 or math.abs(wy - dy) > 1 then
 			if not learned then
 				-- Missed with a cell size this draw could not correct, so it is
 				-- stale (a font size change, say); drop it and learn it again.
 				cell = nil
 				set_cell(nil)
+			elseif ratio > 1 then
+				-- The image can shrink once moved, which the new cell size predicts.
+				wx, wy = place()
 			end
 			local again = show(url, at(wx, wy))
 			if again then
@@ -211,8 +289,8 @@ local function patch()
 			end
 		end
 		ya.dbg(string.format(
-			"center-media: rect %dx%d, predicted %sx%s, drawn %dx%d, offset %d,%d",
-			rect.w, rect.h, tostring(pw), tostring(ph), drawn.w, drawn.h, dx, dy
+			"center-media: rect %dx%d, predicted %sx%s, drawn %dx%d, ratio %g, offset %d,%d",
+			rect.w, rect.h, tostring(pw), tostring(ph), drawn.w, drawn.h, ratio, dx, dy
 		))
 
 		-- Report the image as if it had started at the top of the rect, so the
@@ -221,7 +299,7 @@ local function patch()
 		-- what centers the image and the metadata together. The gap added at the
 		-- top comes third, for the bundled previewer to leave as much room under
 		-- metadata that does not fit.
-		return ui.Rect({ x = rect.x, y = rect.y, w = rect.w, h = dy + drawn.h }), err, dy
+		return ui.Rect({ x = rect.x, y = rect.y, w = rect.w, h = dy + math.ceil(drawn.h / ratio) }), err, dy
 	end
 
 	ya.preview_widget = function(job, widgets)
@@ -235,12 +313,25 @@ local function patch()
 		if not mine or type(widgets) ~= "table" then
 			return widget(job, widgets)
 		end
-		for _, w in ipairs(widgets) do
+		for i, w in ipairs(widgets) do
 			pcall(function()
+				local area = w:area()
+				-- With a ratio above 1 the metadata lies in cells Yazi thinks the
+				-- image takes, and a `ui.Clear` there makes Yazi erase them and
+				-- peek again, which clears them again. Spaces blank them as well.
+				-- A clear of the whole pane stays: it removes an image.
+				local pane = job.area
+				if clears[w] and measure_ratio() > 1
+					and not (area.x == pane.x and area.y == pane.y and area.w == pane.w and area.h == pane.h)
+				then
+					local blank = text(string.rep(string.rep(" ", area.w), area.h, "\n"))
+					blank:area(area)
+					widgets[i] = blank
+					return
+				end
 				if opts.text == "center" then
 					w:align(ui.Align.CENTER)
 				end
-				local area = w:area()
 				local x, y, width, height = area.x, area.y, area.w, area.h
 				local bw, bh = widths[w], heights[w]
 				if bw and bw < width then
@@ -361,6 +452,7 @@ end
 
 function M:peek(job)
 	local t = target(job, true, true)
+	screen = screen_cell()
 	patch()
 	current.url = job and job.file and tostring(job.file.url)
 	active = true
